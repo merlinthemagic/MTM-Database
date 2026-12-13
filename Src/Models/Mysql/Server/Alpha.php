@@ -8,6 +8,14 @@ abstract class Alpha extends \MTM\Utilities\Tools\Validations\V1
 	protected $_dbUsername=null;
 	protected $_dbPassword=null;
 	protected $_dbPort=3306;
+	protected $_sslObj=null;
+	
+	//optional replica that serves the reads. Nothing is inherited from the master, the replica has its own settings
+	protected $_repHostname=null;
+	protected $_repUsername=null;
+	protected $_repPassword=null;
+	protected $_repPort=3306;
+	protected $_repSslObj=null;
 	
 	protected $_debug=false;
 	protected $_exRewrites=array();
@@ -54,6 +62,77 @@ abstract class Alpha extends \MTM\Utilities\Tools\Validations\V1
 		$this->_dbPort		= $port;
 		
 		return $this;
+	}
+	public function setSsl($caPath=null, $certPath=null, $keyPath=null, $verifyServer=true)
+	{
+		//$caPath: CA certificate used to verify the server
+		//$certPath + $keyPath: client certificate and private key, for accounts that REQUIRE X509 / SUBJECT / ISSUER
+		//the account password is still sent, use an empty string if the account has none
+		//call with no arguments to go back to a connection without certificates
+		//connections that are already open keep their settings until they reconnect
+		//applies to the master only, the replica has setReplicaSsl()
+		$this->_sslObj		= $this->getSslObj($caPath, $certPath, $keyPath, $verifyServer);
+		return $this;
+	}
+	public function setReplica($hostname, $username=null, $password=null, $port=3306)
+	{
+		//reads go to the replica once it has caught up to the last write this process made, all writes go to the master
+		//$hostname === null removes the replica, everything goes to the master
+		if ($hostname !== null) {
+			$this->isStrMax($hostname, 255, true);
+			$this->isStr($username, true);
+			$this->isStr($password, true);
+			$this->isint($port, true);
+		} else {
+			$username	= null;
+			$password	= null;
+			$port		= 3306;
+		}
+		$this->_repHostname	= $hostname;
+		$this->_repUsername	= $username;
+		$this->_repPassword	= $password;
+		$this->_repPort		= $port;
+		$this->replicaChanged();
+		return $this;
+	}
+	public function setReplicaSsl($caPath=null, $certPath=null, $keyPath=null, $verifyServer=true)
+	{
+		//same as setSsl(), for the replica connection
+		//call with no arguments to go back to a connection without certificates
+		$this->_repSslObj	= $this->getSslObj($caPath, $certPath, $keyPath, $verifyServer);
+		return $this;
+	}
+	public function hasReplica()
+	{
+		return ($this->_repHostname !== null);
+	}
+	public function getReplicaHostname()
+	{
+		return $this->_repHostname;
+	}
+	protected function getSslObj($caPath, $certPath, $keyPath, $verifyServer)
+	{
+		if ($caPath === null && $certPath === null && $keyPath === null) {
+			return null;
+		} elseif (($certPath === null) !== ($keyPath === null)) {
+			throw new \Exception("Client certificate and key must be set together", 18794);
+		} elseif (is_bool($verifyServer) === false) {
+			throw new \Exception("Invalid server verification input", 18795);
+		}
+		foreach (array($caPath, $certPath, $keyPath) as $path) {
+			if ($path !== null && (is_string($path) === false || is_readable($path) === false)) {
+				throw new \Exception("Certificate file is not readable", 18796);
+			}
+		}
+		$rObj				= new \stdClass();
+		$rObj->ca			= $caPath;
+		$rObj->cert			= $certPath;
+		$rObj->key			= $keyPath;
+		$rObj->verify		= $verifyServer;
+		return $rObj;
+	}
+	protected function replicaChanged()
+	{
 	}
 	public function setExceptionRewrite($dbCode, $exMsg="", $exCode=0)
 	{

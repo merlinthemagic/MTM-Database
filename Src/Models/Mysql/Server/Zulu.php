@@ -31,7 +31,7 @@ class Zulu extends Methods
 	{
 		//on exception this object will be called
 		if ($obj === null && $method === null) {
-			$this->_termCb		= null;
+			$this->_exCb		= null;
 		} elseif (is_object($obj) === false) {
 			throw new \Exception("Invalid input, object expected", 19847);
 		} elseif (is_string($method) === false) {
@@ -40,6 +40,24 @@ class Zulu extends Methods
 			throw new \Exception("Invalid input, object does not contain method", 19849);
 		} else {
 			$this->_exCb		= array($obj, $method);
+		}
+		
+		return $this;
+	}
+	public function setReplicaCb($obj, $method)
+	{
+		//called with ($serverObj, $infoObj) when the replica falls behind, recovers or cannot be reached,
+		//see notify() for the states. Without a callback problems are written to the error log
+		if ($obj === null && $method === null) {
+			$this->_repCb		= null;
+		} elseif (is_object($obj) === false) {
+			throw new \Exception("Invalid input, object expected", 19847);
+		} elseif (is_string($method) === false) {
+			throw new \Exception("Invalid input, string expected", 19848);
+		} elseif (method_exists($obj, $method) === false) {
+			throw new \Exception("Invalid input, object does not contain method", 19849);
+		} else {
+			$this->_repCb		= array($obj, $method);
 		}
 		
 		return $this;
