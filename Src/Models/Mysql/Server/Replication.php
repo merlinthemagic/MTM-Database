@@ -2,9 +2,15 @@
 //© 2026 Martin Peter Madsen
 namespace MTM\Database\Models\Mysql\Server;
 
-abstract class Adaptors extends Alpha
+abstract class Replication extends Methods
 {
-	//Connections and the routing between master and replica.
+	//Everything needed to split reads and writes between a master and a replica, and to connect with certificates.
+	//Nothing in Alpha.php or Methods.php knows about this class. It sits on top of Methods and takes over:
+	//getAdaptor():			decides which connection a query in Methods.php gets, and makes the connections
+	//getAll() / getRow():	routed to the replica or the master, then handed to the method in Methods.php
+	//insert() / update() / delete(): handed to the method in Methods.php, with the token fetched after
+	//exceptionHandler():	sees the original exception before Methods.php rewrites it
+	//terminateClient():	also closes the replica connection, and keeps the writes of the client in the token
 	//
 	//Each client has one connection to the master and, when a replica is set, one to the replica.
 	//All writes go to the master. Reads go to the replica, but only once that replica has executed
@@ -17,12 +23,16 @@ abstract class Adaptors extends Alpha
 	//			a replica we connect to tomorrow can be further behind than the one we use today
 	//verified:	a connection is verified when it has been shown to contain the current token, tracked by
 	//			comparing the token version stored on the connection to $_gtidVer
-
-	protected $_adapObjs=array(); //master connections by client guid
+	
+	protected $_sslObj=null;
+	
+	//optional replica that serves the reads. Nothing is inherited from the master, the replica has its own settings
+	protected $_repHostname=null;
+	protected $_repUsername=null;
+	protected $_repPassword=null;
+	protected $_repPort=3306;
+	protected $_repSslObj=null;
 	protected $_repObjs=array(); //replica connections by client guid
-	protected $_waitTimeoutErr=false;
-	protected $_connTimeout=60;
-	protected $_exCb=null;
 
 	protected $_gtidOk=true; //false: master has no usable GTIDs, every read goes to the master
 	protected $_gtidCarry=""; //tokens from master connections that have closed
@@ -41,16 +51,107 @@ abstract class Adaptors extends Alpha
 	protected $_repCheckSecs=1;
 	protected $_repAlarmSecs=30;
 	protected $_masterWaitSecs=3;
+	protected $_masterOnly=array(); //client guids that never read from the replica
+	protected $_routeObj=null; //replica connection the query in progress must use
+	protected $_rawEx=null; //first exception of the query in progress, before it was rewritten
 	protected $_repStats=array("replicaReads" => 0, "masterReads" => 0, "checks" => 0, "checksFailed" => 0);
 
-	public function waitTimeoutHandler($errno, $errstr, $errfile=null, $errline=null)
+	//settings
+	public function setSsl($caPath=null, $certPath=null, $keyPath=null, $verifyServer=true)
 	{
-		$this->_waitTimeoutErr	= true;
+		//$caPath: CA certificate used to verify the server
+		//$certPath + $keyPath: client certificate and private key, for accounts that REQUIRE X509 / SUBJECT / ISSUER
+		//the account password is still sent, use an empty string if the account has none
+		//call with no arguments to go back to a connection without certificates
+		//connections that are already open keep their settings until they reconnect
+		//applies to the master only, the replica has setReplicaSsl()
+		$this->_sslObj		= $this->getSslObj($caPath, $certPath, $keyPath, $verifyServer);
 		return $this;
 	}
-	public function setConnectTimeout($secs)
+	public function setReplica($hostname, $username=null, $password=null, $port=3306)
 	{
-		$this->_connTimeout	= $secs;
+		//reads go to the replica once it has caught up to the last write this process made, all writes go to the master
+		//$hostname === null removes the replica, everything goes to the master
+		if ($hostname !== null) {
+			$this->isStrMax($hostname, 255, true);
+			$this->isStr($username, true);
+			$this->isStr($password, true);
+			$this->isint($port, true);
+		} else {
+			$username	= null;
+			$password	= null;
+			$port		= 3306;
+		}
+		$this->_repHostname	= $hostname;
+		$this->_repUsername	= $username;
+		$this->_repPassword	= $password;
+		$this->_repPort		= $port;
+		$this->replicaChanged();
+		return $this;
+	}
+	public function setReplicaSsl($caPath=null, $certPath=null, $keyPath=null, $verifyServer=true)
+	{
+		//same as setSsl(), for the replica connection
+		//call with no arguments to go back to a connection without certificates
+		$this->_repSslObj	= $this->getSslObj($caPath, $certPath, $keyPath, $verifyServer);
+		return $this;
+	}
+	public function hasReplica()
+	{
+		return ($this->_repHostname !== null);
+	}
+	public function getReplicaHostname()
+	{
+		return $this->_repHostname;
+	}
+	public function setMasterOnly($connObj, $bool)
+	{
+		//true: every read from this client goes to the master
+		//use it for work that depends on the session of the master: temporary tables, locks, stored routines that write
+		if ($bool === true) {
+			$this->_masterOnly[$connObj->getGuid()]	= true;
+		} else {
+			unset($this->_masterOnly[$connObj->getGuid()]);
+		}
+		return $this;
+	}
+	protected function getSslObj($caPath, $certPath, $keyPath, $verifyServer)
+	{
+		if ($caPath === null && $certPath === null && $keyPath === null) {
+			return null;
+		} elseif (($certPath === null) !== ($keyPath === null)) {
+			throw new \Exception("Client certificate and key must be set together", 18794);
+		} elseif (is_bool($verifyServer) === false) {
+			throw new \Exception("Invalid server verification input", 18795);
+		}
+		foreach (array($caPath, $certPath, $keyPath) as $path) {
+			if ($path !== null && (is_string($path) === false || is_readable($path) === false)) {
+				throw new \Exception("Certificate file is not readable", 18796);
+			}
+		}
+		$rObj				= new \stdClass();
+		$rObj->ca			= $caPath;
+		$rObj->cert			= $certPath;
+		$rObj->key			= $keyPath;
+		$rObj->verify		= $verifyServer;
+		return $rObj;
+	}
+	public function setReplicaCb($obj, $method)
+	{
+		//called with ($serverObj, $infoObj) when the replica falls behind, recovers or cannot be reached,
+		//see notify() for the states. Without a callback problems are written to the error log
+		if ($obj === null && $method === null) {
+			$this->_repCb		= null;
+		} elseif (is_object($obj) === false) {
+			throw new \Exception("Invalid input, object expected", 19847);
+		} elseif (is_string($method) === false) {
+			throw new \Exception("Invalid input, string expected", 19848);
+		} elseif (method_exists($obj, $method) === false) {
+			throw new \Exception("Invalid input, object does not contain method", 19849);
+		} else {
+			$this->_repCb		= array($obj, $method);
+		}
+		
 		return $this;
 	}
 	public function setReplicaTiming($alarmSecs=30, $checkSecs=1, $retrySecs=5, $connTimeout=5, $masterWaitSecs=3)
@@ -272,28 +373,6 @@ abstract class Adaptors extends Alpha
 			}
 		}
 	}
-	protected function getAdaptor($connObj)
-	{
-		//the master connection
-		try {
-
-			$guid	= $connObj->getGuid();
-			if (array_key_exists($guid, $this->_adapObjs) === true) {
-				$adapObj	= $this->_adapObjs[$guid];
-				if (($adapObj->last + $adapObj->maxWait - 5) >= time() || $this->isAlive($adapObj) === true) {
-					return $adapObj;
-				}
-				//no good, redo the adaptor
-				$this->dropMaster($guid, false);
-			}
-			$adapObj					= $this->newAdaptor($connObj, "master");
-			$this->_adapObjs[$guid]		= $adapObj;
-			return $adapObj;
-
-		} catch (\Exception $e) {
-			$this->exceptionHandler($e);
-		}
-	}
 	protected function getReplicaAdaptor($connObj)
 	{
 		//the replica connection, or null if the replica cannot be used right now. Never throws, the master is the fallback
@@ -501,7 +580,7 @@ abstract class Adaptors extends Alpha
 				return $this->getAdaptor($connObj);
 			}
 		}
-		if ($connObj->getMasterOnly() === true || $this->_gtidOk === false || count($this->_gtidLost) > 0) {
+		if (array_key_exists($guid, $this->_masterOnly) === true || $this->_gtidOk === false || count($this->_gtidLost) > 0) {
 			return $this->getMasterForRead($connObj);
 		}
 		$repObj	= $this->getReplicaAdaptor($connObj);
@@ -657,65 +736,167 @@ abstract class Adaptors extends Alpha
 			return "write";
 		}
 	}
-	protected function fetch($adapObj, $query, $qPs, $mode)
+	protected function connFailed($connObj, $e)
 	{
-		$adapObj->last	= time();
-		$stmt			= $adapObj->adaptor->prepare($query);
-		if ($qPs === null) {
-			$stmt->execute();
-		} else {
-			//use parameters
-			$stmt->execute($qPs);
-		}
-		if ($mode == "all") {
-			$rows	= $stmt->fetchAll(\PDO::FETCH_ASSOC);
-			if (count($rows) == 0) {
-				$rows	= null;
-			}
-			return $rows;
-		} else {
-			$row	= $stmt->fetch(\PDO::FETCH_ASSOC);
-			if ($row === false) {
-				$row	= null;
-			}
-			return $row;
+		//a dead master connection is of no use, the next call gets a new one
+		if ($this->isConnLost($e) === true) {
+			$this->dropMaster($connObj->getGuid(), false);
 		}
 	}
-	protected function runQuery($connObj, $query, $qPs, $mode)
+	
+	//everything below replaces or wraps a method in Methods.php
+	protected function getAdaptor($connObj, $resursive=false)
 	{
-		if ($this->hasReplica() === false) {
-			return $this->fetch($this->getAdaptor($connObj), $query, $qPs, $mode);
+		if ($this->_routeObj !== null) {
+			//a read that has been routed to the replica
+			return $this->_routeObj;
 		}
-
+		//the master connection
+		try {
+			
+			$guid	= $connObj->getGuid();
+			if (array_key_exists($guid, $this->_adapObjs) === true) {
+				$adapObj	= $this->_adapObjs[$guid];
+				if (($adapObj->last + $adapObj->maxWait - 5) >= time() || $this->isAlive($adapObj) === true) {
+					return $adapObj;
+				}
+				//no good, redo the adaptor
+				$this->dropMaster($guid, false);
+			}
+			$adapObj					= $this->newAdaptor($connObj, "master");
+			$this->_adapObjs[$guid]		= $adapObj;
+			return $adapObj;
+			
+		} catch (\Exception $e) {
+			$this->exceptionHandler($e);
+		}
+	}
+	public function terminateClient($connObj)
+	{
+		//writes made by the client stay in the token
+		$this->closeAdaptor($this->dropMaster($connObj->getGuid(), false));
+		$this->closeAdaptor($this->dropReplica($connObj->getGuid()));
+		unset($this->_masterOnly[$connObj->getGuid()]);
+		return $this;
+	}
+	public function getAll($connObj, $query, $qPs)
+	{
+		return $this->routeQuery($connObj, $query, function() use ($connObj, $query, $qPs) {
+			return parent::getAll($connObj, $query, $qPs);
+		});
+	}
+	public function getRow($connObj, $query, $qPs)
+	{
+		return $this->routeQuery($connObj, $query, function() use ($connObj, $query, $qPs) {
+			return parent::getRow($connObj, $query, $qPs);
+		});
+	}
+	public function insert($connObj, $tableName, &$rows, $dupAction)
+	{
+		return $this->writeCall($connObj, "write", function() use ($connObj, $tableName, &$rows, $dupAction) {
+			return parent::insert($connObj, $tableName, $rows, $dupAction);
+		});
+	}
+	public function update($connObj, $tableName, $row, $query, $qPs)
+	{
+		return $this->writeCall($connObj, "write", function() use ($connObj, $tableName, $row, $query, $qPs) {
+			return parent::update($connObj, $tableName, $row, $query, $qPs);
+		});
+	}
+	public function delete($connObj, $tableName, $query, $qPs)
+	{
+		return $this->writeCall($connObj, "write", function() use ($connObj, $tableName, $query, $qPs) {
+			return parent::delete($connObj, $tableName, $query, $qPs);
+		});
+	}
+	protected function exceptionHandler($e)
+	{
+		if ($this->_routeObj !== null) {
+			//a read on the replica failed. Not an error yet, routeQuery() lets the master try
+			throw $e;
+		}
+		if ($this->_rawEx === null) {
+			$this->_rawEx	= $e;
+		}
+		parent::exceptionHandler($e);
+	}
+	protected function routeQuery($connObj, $query, $call)
+	{
+		//$call runs the query in Methods.php, the connection it gets from getAdaptor() is decided here
+		if ($this->hasReplica() === false) {
+			return $call();
+		}
 		$type	= $this->getQueryType($query);
 		if ($type == "read") {
 			$adapObj	= $this->getReadAdaptor($connObj);
-			if ($adapObj->role == "replica") {
+			if (is_object($adapObj) === true && $adapObj->role == "replica") {
+				$this->_routeObj	= $adapObj;
 				try {
-					$rData	= $this->fetch($adapObj, $query, $qPs, $mode);
+					$rData				= $call();
+					$this->_routeObj	= null;
 					$this->_repStats["replicaReads"]++;
 					return $rData;
 				} catch (\Exception $e) {
 					//the replica could not serve the read, the master gets to try
+					$this->_routeObj	= null;
 					if ($this->isConnLost($e) === true) {
 						$this->dropReplica($connObj->getGuid());
 					}
-					$adapObj	= $this->getMasterForRead($connObj);
+					$this->getMasterForRead($connObj);
 				}
 			}
-			return $this->fetch($adapObj, $query, $qPs, $mode);
-
+			return $this->masterCall($connObj, $call);
+			
 		} elseif ($type == "master") {
-			return $this->fetch($this->getAdaptor($connObj), $query, $qPs, $mode);
+			return $this->masterCall($connObj, $call);
+		} else {
+			return $this->writeCall($connObj, $type, $call);
 		}
-
-		$adapObj	= $this->getAdaptor($connObj);
+	}
+	protected function masterCall($connObj, $call)
+	{
+		//something that does not change data, on the master
+		$this->_rawEx	= null;
+		try {
+			$rData	= $call();
+		} catch (\Exception $e) {
+			$this->connFailed($connObj, ($this->_rawEx !== null ? $this->_rawEx : $e));
+			throw $e;
+		}
+		if ($this->_rawEx !== null) {
+			//failed, but the exception callback chose not to throw
+			$this->connFailed($connObj, $this->_rawEx);
+		}
+		return $rData;
+	}
+	protected function writeCall($connObj, $type, $call)
+	{
+		//a write, on the master. $type: write, begin or end
+		if ($this->hasReplica() === false) {
+			return $call();
+		}
+		$this->_rawEx	= null;
+		$adapObj		= $this->getAdaptor($connObj);
+		if (is_object($adapObj) === false) {
+			return $call();
+		}
 		try {
 			$this->beforeWrite($adapObj);
-			$rData	= $this->fetch($adapObj, $query, $qPs, $mode);
 		} catch (\Exception $e) {
 			$this->writeFailed($connObj, $adapObj, $e);
+			$this->exceptionHandler($e);
+			return null;
+		}
+		try {
+			$rData	= $call();
+		} catch (\Exception $e) {
+			$this->writeFailed($connObj, $adapObj, ($this->_rawEx !== null ? $this->_rawEx : $e));
 			throw $e;
+		}
+		if ($this->_rawEx !== null) {
+			//failed, but the exception callback chose not to throw
+			$this->writeFailed($connObj, $adapObj, $this->_rawEx);
+			return $rData;
 		}
 		if ($type == "begin") {
 			$adapObj->inTrans	= true;
@@ -724,63 +905,5 @@ abstract class Adaptors extends Alpha
 		}
 		$this->afterWrite($connObj, $adapObj);
 		return $rData;
-	}
-	protected function connFailed($connObj, $e)
-	{
-		//a dead master connection is of no use, the next call gets a new one
-		if ($this->isConnLost($e) === true) {
-			$this->dropMaster($connObj->getGuid(), false);
-		}
-	}
-	protected function exceptionHandler($e)
-	{
-		//quash the original exception and issue a generic one
-		//otherwise the exception might leak data database might bubble
-		//e.g. SQLSTATE[HY000] [1044] Access denied for user 'XXXXX'@'%' to database 'XXXXX' - Code: 1044
-		//set the error code so error handlers can still understand what is going on, the dangerous part is in the message
-		//if you dont want to leak the code, rewrite it
-		
-		try {
-		
-			$dbCode	= $e->getCode();
-			if (strpos($e->getMessage(), "violation: 1062 Duplicate entry") !== false) {
-				$dbCode	= 1062;
-			} elseif (strpos($e->getMessage(), "General error: 2006 MySQL server has gone away") !== false) {
-				$dbCode	= 2006;
-			} elseif (strpos($e->getMessage(), "General error: 1290 The MySQL server is running with the --read-only option so it cannot execute this statement") !== false) {
-				$dbCode	= 1290;
-			}
-			
-			if (array_key_exists($dbCode, $this->_exRewrites) === true) {
-				$rwObj	= $this->_exRewrites[$dbCode];
-				throw new \Exception($rwObj->exMsg, $rwObj->exCode);
-				
-			} elseif ($this->getDebug() === true) {
-				//want all errors to be thrown as exceptions rather that PDOExceptions (can use string codes)
-				$errMsg		= $e->getMessage();
-				$errCode	= $e->getCode();
-				if (ctype_digit((string) $errCode) === false) {
-					$errMsg		.= " --- '".$errCode."'";
-					$errCode	= 18622;
-				}
-				throw new \Exception($errMsg, $errCode);
-				
-			} else {
-				//default
-				throw new \Exception("MAC-DB", 0);
-			}
-			
-		} catch(\Exception $e2) {
-			$reThrow	= true;
-			if ($this->_exCb !== null) {
-				try {
-					$reThrow	= call_user_func_array($this->_exCb, array($this, $e2));
-				} catch(\Exception $e3) {
-				}
-			}
-			if ($reThrow === true) {
-				throw $e2;
-			}
-		}
 	}
 }

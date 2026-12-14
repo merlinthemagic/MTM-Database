@@ -2,9 +2,13 @@
 //� 2023 Martin Peter Madsen
 namespace MTM\Database\Models\Mysql\Server;
 
-abstract class Methods extends Adaptors
+abstract class Methods extends Alpha
 {
+	protected $_adapObjs=array();
+	protected $_waitTimeoutErr=false;
+	protected $_connTimeout=60;
 	protected $_termCbs=array();
+	protected $_exCb=null;
 
 	public function getNewClient($dbName)
 	{
@@ -15,11 +19,178 @@ abstract class Methods extends Adaptors
 		$rObj->setParent($this);
 		return $rObj;
 	}
+	public function waitTimeoutHandler($errno, $errstr, $errfile=null, $errline=null)
+	{
+		$this->_waitTimeoutErr	= true;
+		return $this;
+	}
+	public function setConnectTimeout($secs)
+	{
+		$this->_connTimeout	= $secs;
+		return $this;
+	}
+	protected function getAdaptor($connObj, $resursive=false)
+	{
+		try {
+			
+			if (array_key_exists($connObj->getGuid(), $this->_adapObjs) === true) {
+				
+				$adapObj	= $this->_adapObjs[$connObj->getGuid()];
+				
+				//adaptor exists, lets make sure it is still valid
+				$tOut	= ($adapObj->last + $adapObj->maxWait - 5);
+				if ($tOut < time()) {
+					//our last request was a long time ago
+					//so the connection may have timed out, do a more complete test
+					
+					try {
+						
+						set_error_handler(array($this, "waitTimeoutHandler"));
+						//dont use the conn obj as it will end in a endless loop
+						@$adapObj->adaptor->query("SELECT 1");
+						restore_error_handler();
+						
+						if ($this->_waitTimeoutErr === true) {
+							//sometimes a timeout error does not result in an exception
+							//rather we get a packet out of order warning
+							//PHP Warning:  Packets out of order. Expected 1 received 0. Packet size=145
+							$this->_waitTimeoutErr	= false;
+							unset($this->_adapObjs[$connObj->getGuid()]);
+							if ($resursive === false) {
+								return $this->getAdaptor($connObj, true);
+							} else {
+								$this->exceptionHandler($e);
+							}
+						}
+						
+					} catch (\Exception $e) {
+						
+						$this->_waitTimeoutErr	= false;
+						restore_error_handler();
+						unset($this->_adapObjs[$connObj->getGuid()]);
+						
+						switch ($e->getCode()) {
+							case "HY000":
+								//catch timeout errors: SQLSTATE[HY000]: General error: 2006 MySQL server has gone away HY000
+								if ($resursive === false) {
+									return $this->getAdaptor($connObj, true);
+								} else {
+									$this->exceptionHandler($e);
+								}
+								break;
+							default:
+								$this->exceptionHandler($e);
+						}
+						
+					} catch (\PDOException $e) {
+						//no good, redo the adaptor
+						$this->_waitTimeoutErr	= false;
+						restore_error_handler();
+						unset($this->_adapObjs[$connObj->getGuid()]);
+						
+						switch ($e->getCode()) {
+							default:
+								if ($resursive === false) {
+									return $this->getAdaptor($connObj, true);
+								} else {
+									$this->exceptionHandler($e);
+								}
+						}
+					}
+				}
+				
+			} else {
+				
+				if ($connObj->getDatabaseName() === null) {
+					throw new \Exception("Default database name must be set", 1111);
+				}
+				$e	= null;
+				try {
+					
+					//Install PDO classes on CentOS: yum install php-mysqlnd --enablerepo=remi,epel
+					//stop from raising errors, throw exceptions in stead
+					$opts = array(
+							\PDO::ATTR_ERRMODE	 				=> \PDO::ERRMODE_EXCEPTION,
+							\PDO::ATTR_TIMEOUT					=> $this->_connTimeout,
+							\PDO::ATTR_EMULATE_PREPARES		 	=> false
+					);
+					
+					$adaptor 				= new \PDO("mysql:host=".$this->_hostname.":".$this->_dbPort.";dbname=".$connObj->getDatabaseName(), $this->_dbUsername, $this->_dbPassword, $opts);
+
+					$adapObj				= new \stdClass();
+					$adapObj->init			= time();
+					$adapObj->last			= time();
+					$adapObj->trans			= time();
+					$adapObj->adaptor		= $adaptor;
+					$adapObj->maxWait		= 28800;
+					$adapObj->maxPacket		= 1048576;
+					$adapObj->maxPrepCount	= 16382;
+					
+					//test renewing the adaptor
+					//     				$adapObj->adaptor->query("SET SESSION wait_timeout = 3");
+					
+					$query		= "SHOW SESSION VARIABLES LIKE \"wait_timeout\"";
+					$stmt		= $adapObj->adaptor->prepare($query);
+					$stmt->execute();
+					$row		= $stmt->fetch(\PDO::FETCH_ASSOC);
+					if ($row !== false) {
+						$adapObj->maxWait		= intval($row["Value"]);
+					}
+					
+					$query		= "SHOW SESSION VARIABLES LIKE \"max_allowed_packet\"";
+					$stmt		= $adapObj->adaptor->prepare($query);
+					$stmt->execute();
+					$row		= $stmt->fetch(\PDO::FETCH_ASSOC);
+					if ($row !== false) {
+						$adapObj->maxPacket		= intval($row["Value"]);
+					}
+					
+					$query		= "SELECT @@max_prepared_stmt_count AS Count";
+					$stmt		= $adapObj->adaptor->prepare($query);
+					$stmt->execute();
+					$row		= $stmt->fetch(\PDO::FETCH_ASSOC);
+					if ($row !== false) {
+						$adapObj->maxPrepCount	= intval($row["Count"]);
+					}
+					
+					$this->_adapObjs[$connObj->getGuid()]	= $adapObj;
+					
+				} catch (\Exception $e) {
+					switch ($e->getCode()) {
+						case 2002:
+							if (strpos(strtolower($e->getMessage()), "getaddrinfo failed") !== false) {
+								//DNS resolution error
+								throw new \Exception("Cannot resolve database host: " . $this->_hostname);
+							} else {
+								throw $e;
+							}
+							break;
+						default:
+							throw $e;
+					}
+				} catch (\PDOException $e) {
+					$this->exceptionHandler($e);
+				}
+			}
+			return $adapObj;
+			
+		} catch (\Exception $e) {
+			$this->exceptionHandler($e);
+		} catch (\PDOException $e) {
+			$this->exceptionHandler($e);
+		}
+	}
 	public function terminateClient($connObj)
 	{
-		//writes made by the client stay in the token
-		$this->closeAdaptor($this->dropMaster($connObj->getGuid(), false));
-		$this->closeAdaptor($this->dropReplica($connObj->getGuid()));
+		if (array_key_exists($connObj->getGuid(), $this->_adapObjs) === true) {
+			$adapObj	= $this->_adapObjs[$connObj->getGuid()];
+			unset($this->_adapObjs[$connObj->getGuid()]);
+			try {
+				@$adapObj->adaptor->query("KILL CONNECTION_ID()");
+			} catch (\Exception $e) {
+				//nothing, its just an interupted execution (pid went away)
+			}
+		}
 		return $this;
 	}
 	public function getMaxPacket($connObj)
@@ -40,10 +211,23 @@ abstract class Methods extends Adaptors
 	{
 		try {
 			
-			return $this->runQuery($connObj, $query, $qPs, "all");
+			$adapObj		= $this->getAdaptor($connObj);
+			$adapObj->last	= time();
+			$stmt			= $adapObj->adaptor->prepare($query);
+			if ($qPs === null) {
+				$stmt->execute();
+			} else {
+				//use parameters
+				$stmt->execute($qPs);
+			}
+			
+			$rows	= $stmt->fetchAll(\PDO::FETCH_ASSOC);
+			if (count($rows) == 0) {
+				$rows	= null;
+			}
+			return $rows;
 			
 		} catch(\Exception $e) {
-			$this->connFailed($connObj, $e);
 			$this->exceptionHandler($e);
 		}
 	}
@@ -51,6 +235,8 @@ abstract class Methods extends Adaptors
 	{
 		try {
 			
+			$adapObj		= $this->getAdaptor($connObj);
+			$adapObj->last	= time();
 			$query			= trim($query);
 			if (preg_match("/^select/i", $query) == 1 && preg_match("/limit/i", $query) == 0) {
 				//select query does not have a limit in it get row implies a single return
@@ -58,10 +244,22 @@ abstract class Methods extends Adaptors
 				$query	.= "
 						LIMIT 1";
 			}
-			return $this->runQuery($connObj, $query, $qPs, "row");
+			$adapObj->last	= time();
+			$stmt			= $adapObj->adaptor->prepare($query);
+			if ($qPs === null) {
+				$stmt->execute();
+			} else {
+				//use parameters
+				$stmt->execute($qPs);
+			}
+			
+			$row	= $stmt->fetch(\PDO::FETCH_ASSOC);
+			if ($row === false) {
+				$row	= null;
+			}
+			return $row;
 			
 		} catch(\Exception $e) {
-			$this->connFailed($connObj, $e);
 			$this->exceptionHandler($e);
 		}
 	}
@@ -79,12 +277,10 @@ abstract class Methods extends Adaptors
 	//without referace we would have the data in 3 places
 	public function insert($connObj, $tableName, &$rows, $dupAction)
 	{
-		$adapObj	= null;
 		try {
 			
 			$adapObj		= $this->getAdaptor($connObj);
 			$adapObj->last	= time();
-			$this->beforeWrite($adapObj);
 			//prep the rows
 			if (is_array($rows) === true) {
 				if (is_array(current($rows)) === false) {
@@ -193,12 +389,11 @@ abstract class Methods extends Adaptors
 							$stmt->execute($aQuery["iValues"]);
 						}
 						
-						$newId	= null;
 						if ($rowCount == 1) {
-							$newId	= $adapObj->adaptor->lastInsertId();
+							return $adapObj->adaptor->lastInsertId();
+						} else {
+							return;
 						}
-						$this->afterWrite($connObj, $adapObj);
-						return $newId;
 						
 					} else {
 						//no columns, nothing to do
@@ -212,19 +407,15 @@ abstract class Methods extends Adaptors
 				throw new \Exception("Invalid Input: Rows");
 			}
 		} catch(\Exception $e) {
-			$this->writeFailed($connObj, $adapObj, $e);
-			$this->connFailed($connObj, $e);
 			$this->exceptionHandler($e);
 		}
 	}
 	public function update($connObj, $tableName, $row, $query, $qPs)
 	{
-		$adapObj	= null;
 		try {
 			
 			$adapObj		= $this->getAdaptor($connObj);
 			$adapObj->last	= time();
-			$this->beforeWrite($adapObj);
 			if (is_array($row) === true) {
 				$colCount	= count($row);
 				if ($colCount > 0) {
@@ -268,7 +459,6 @@ abstract class Methods extends Adaptors
 						$adapObj->last	= time();
 						$stmt			= $adapObj->adaptor->prepare($update);
 						$stmt->execute($qPs);
-						$this->afterWrite($connObj, $adapObj);
 						
 					} else {
 						throw new \Exception("Invalid Input: Row");
@@ -282,19 +472,15 @@ abstract class Methods extends Adaptors
 			}
 			
 		} catch(\Exception $e) {
-			$this->writeFailed($connObj, $adapObj, $e);
-			$this->connFailed($connObj, $e);
 			$this->exceptionHandler($e);
 		}
 	}
 	public function delete($connObj, $tableName, $query, $qPs)
 	{
-		$adapObj	= null;
 		try {
 			
 			$adapObj		= $this->getAdaptor($connObj);
 			$adapObj->last	= time();
-			$this->beforeWrite($adapObj);
 			$delete	= "DELETE FROM `".$connObj->getDatabaseName(). "`.`" . $tableName . "`";
 			if ($query !== null) {
 				$delete	.= " WHERE " . $query;
@@ -308,12 +494,60 @@ abstract class Methods extends Adaptors
 				//use parameters
 				$stmt->execute($qPs);
 			}
-			$this->afterWrite($connObj, $adapObj);
 			
 		} catch(\Exception $e) {
-			$this->writeFailed($connObj, $adapObj, $e);
-			$this->connFailed($connObj, $e);
 			$this->exceptionHandler($e);
+		}
+	}
+	protected function exceptionHandler($e)
+	{
+		//quash the original exception and issue a generic one
+		//otherwise the exception might leak data database might bubble
+		//e.g. SQLSTATE[HY000] [1044] Access denied for user 'XXXXX'@'%' to database 'XXXXX' - Code: 1044
+		//set the error code so error handlers can still understand what is going on, the dangerous part is in the message
+		//if you dont want to leak the code, rewrite it
+		
+		try {
+		
+			$dbCode	= $e->getCode();
+			if (strpos($e->getMessage(), "violation: 1062 Duplicate entry") !== false) {
+				$dbCode	= 1062;
+			} elseif (strpos($e->getMessage(), "General error: 2006 MySQL server has gone away") !== false) {
+				$dbCode	= 2006;
+			} elseif (strpos($e->getMessage(), "General error: 1290 The MySQL server is running with the --read-only option so it cannot execute this statement") !== false) {
+				$dbCode	= 1290;
+			}
+			
+			if (array_key_exists($dbCode, $this->_exRewrites) === true) {
+				$rwObj	= $this->_exRewrites[$dbCode];
+				throw new \Exception($rwObj->exMsg, $rwObj->exCode);
+				
+			} elseif ($this->getDebug() === true) {
+				//want all errors to be thrown as exceptions rather that PDOExceptions (can use string codes)
+				$errMsg		= $e->getMessage();
+				$errCode	= $e->getCode();
+				if (ctype_digit((string) $errCode) === false) {
+					$errMsg		.= " --- '".$errCode."'";
+					$errCode	= 18622;
+				}
+				throw new \Exception($errMsg, $errCode);
+				
+			} else {
+				//default
+				throw new \Exception("MAC-DB", 0);
+			}
+			
+		} catch(\Exception $e2) {
+			$reThrow	= true;
+			if ($this->_exCb !== null) {
+				try {
+					$reThrow	= call_user_func_array($this->_exCb, array($this, $e2));
+				} catch(\Exception $e3) {
+				}
+			}
+			if ($reThrow === true) {
+				throw $e2;
+			}
 		}
 	}
 }

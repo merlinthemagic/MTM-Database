@@ -4,7 +4,7 @@ namespace MTM\Database\Factories;
 
 class Mysql extends Base
 {
-	public function getConnection($host, $user, $pass, $port=3306)
+	public function getConnection($host, $user, $pass, $port)
 	{
 		$rObj	= new \MTM\Database\Models\Mysql\Server\Zulu();
 		$rObj->setHostname($host);

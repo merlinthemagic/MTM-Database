@@ -7,7 +7,6 @@ abstract class Methods extends Alpha
 	protected $_parentObj=null;
 	protected $_guid=null;
 	protected $_databaseName=null;
-	protected $_masterOnly=false;
 	
 	public function __construct()
 	{
@@ -38,17 +37,6 @@ abstract class Methods extends Alpha
 	public function getDatabaseName()
 	{
 		return $this->_databaseName;
-	}
-	public function setMasterOnly($bool)
-	{
-		//true: every read from this client goes to the master, even when the server has a replica
-		//use it for work that depends on the session of the master: temporary tables, locks, stored routines that write
-		$this->_masterOnly	= ($bool === true);
-		return $this;
-	}
-	public function getMasterOnly()
-	{
-		return $this->_masterOnly;
 	}
 	public function getAll($query, $qPs=null)
 	{
